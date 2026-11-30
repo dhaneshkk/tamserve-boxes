@@ -256,6 +256,10 @@ pub struct CameraSection {
     /// Also encode this camera to a smaller copy (AV1) from the frames decoded for detection ([encode]).
     #[serde(default)]
     pub encode: bool,
+    /// Also hand over each frame in colour (packed RGB, `camera::Frame::rgb`), for colour classifiers
+    /// downstream; `pixels` is then the frame's BT.601 luma. Pick a colour stream (`stream = "colour"`).
+    #[serde(default)]
+    pub colour: bool,
     /// Parts of this camera's picture where motion is not looked for:
     /// [[left, top, right, bottom], ...] as shares of its width and height (0 to 1).
     #[serde(default)]
@@ -406,6 +410,8 @@ pub struct Camera {
     pub record: bool,
     pub live: bool,
     pub encode: bool,
+    /// Frames also come in colour ([`crate::camera::Frame::rgb`]).
+    pub colour: bool,
     pub motion_mask: Vec<[f32; 4]>,
     pub safety: Option<PathBuf>,
     pub iogp: Option<PathBuf>,
@@ -555,7 +561,7 @@ impl Config {
             }
             cams.push(Camera { name: c.name.clone(), url, onvif, user: c.user.clone(), password,
                                look_every: c.look_every, weight: c.weight.unwrap_or(1.0), record, live: c.live,
-                               encode: c.encode, motion_mask: c.motion_mask.clone(),
+                               encode: c.encode, colour: c.colour, motion_mask: c.motion_mask.clone(),
                                safety: c.safety.as_ref().map(|p| if p.is_relative() { base.join(p) } else { p.clone() }),
                                iogp: c.iogp.as_ref().map(|p| if p.is_relative() { base.join(p) } else { p.clone() }) });
             let safety = match cams.last().and_then(|c| c.safety.clone()) {
