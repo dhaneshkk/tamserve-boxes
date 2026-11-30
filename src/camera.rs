@@ -150,6 +150,9 @@ pub struct Frame {
     /// How far its colour is from neutral ([`crate::light::chroma`]), when the decoder
     /// gave colour planes; `None` for a gray stream.
     pub chroma: Option<f32>,
+    /// The frame in colour, packed RGB (3 x width bytes per row), for a camera with
+    /// `colour = true`; `pixels` is then its BT.601 luma, `(77 R + 150 G + 29 B + 128) >> 8`.
+    pub rgb: Option<Vec<u8>>,
 }
 
 /// Wakes the step loop when any camera has a new frame.
@@ -724,7 +727,10 @@ fn simple_pipeline(camera: &Camera, target: &str, how: &Opening, caps: &str, syn
 #[allow(clippy::too_many_arguments)]
 fn stream(camera: &Camera, target: &str, how: &Opening, health: &Arc<Health>, newest: &Arc<Mutex<Option<Frame>>>,
           stop: &AtomicBool, bell: &Arc<Bell>, live: Option<&Arc<Tap>>) -> Outcome {
-    let mut caps = "video/x-raw,format=(string){GRAY8,NV12,I420,YV12,NV21}".to_string();
+    // A colour camera's frames are converted to packed RGB (videoconvert follows the stream's
+    // colorimetry); the others keep the gray plane the decoder made.
+    let mut caps = if camera.colour { "video/x-raw,format=RGB".to_string() }
+                   else { "video/x-raw,format=(string){GRAY8,NV12,I420,YV12,NV21}".to_string() };
     if let (Some(w), Some(h)) = (how.width, how.height) {
         caps += &format!(",width={w},height={h}");
     }
@@ -779,16 +785,30 @@ fn stream(camera: &Camera, target: &str, how: &Opening, health: &Arc<Health>, ne
         let (w, ht) = (info.width() as usize, info.height() as usize);
         let stride = frame.plane_stride()[0] as usize;
         let Ok(y) = frame.plane_data(0) else { return Err(gst::FlowError::Error) };
-        // The gray plane, packed. Reuse the buffer the step loop has not taken yet, if any.
+        // The gray plane, packed. Reuse the buffers the step loop has not taken yet, if any.
         let mut slot = n.lock().unwrap();
-        let mut pixels = slot.take().map(|f| f.pixels).unwrap_or_default();
+        let (mut pixels, mut rgb) = slot.take().map(|f| (f.pixels, f.rgb)).unwrap_or_default();
         pixels.resize(w * ht, 0);
-        for r in 0..ht {
-            pixels[r * w..(r + 1) * w].copy_from_slice(&y[r * stride..r * stride + w]);
-        }
+        let chroma = if info.format() == gst_video::VideoFormat::Rgb {
+            let rgb = rgb.get_or_insert_with(Vec::new);
+            rgb.resize(w * ht * 3, 0);
+            for r in 0..ht {
+                let row = &y[r * stride..r * stride + 3 * w];
+                rgb[r * w * 3..(r + 1) * w * 3].copy_from_slice(row);
+                for (g, p) in pixels[r * w..(r + 1) * w].iter_mut().zip(row.chunks_exact(3)) {
+                    *g = luma(p[0], p[1], p[2]);
+                }
+            }
+            Some(chroma_of_rgb(rgb, w, ht))
+        } else {
+            rgb = None;
+            for r in 0..ht {
+                pixels[r * w..(r + 1) * w].copy_from_slice(&y[r * stride..r * stride + w]);
+            }
+            chroma_of(&frame, &info)
+        };
         count += 1;
-        let chroma = chroma_of(&frame, &info);
-        *slot = Some(Frame { pixels, width: w, height: ht, number: count, generation, chroma });
+        *slot = Some(Frame { pixels, width: w, height: ht, number: count, generation, chroma, rgb });
         drop(slot);
         let t = now_ms();
         h.decoded.fetch_add(1, Ordering::Relaxed);
@@ -844,6 +864,32 @@ fn stream(camera: &Camera, target: &str, how: &Opening, health: &Arc<Health>, ne
 
 /// End a shared pipeline cleanly when it is stopped: an end of stream down every branch,
 /// so the recorder closes its open segment whole. Waits at most 3 s for it.
+/// BT.601 luma of one RGB pixel, in integers: `(77 R + 150 G + 29 B + 128) >> 8`.
+#[inline]
+pub fn luma(r: u8, g: u8, b: u8) -> u8 {
+    ((77 * r as u32 + 150 * g as u32 + 29 * b as u32 + 128) >> 8) as u8
+}
+
+/// The [`crate::light::chroma`] score of a packed RGB frame: its BT.601 chroma, 2 x 2 subsampled
+/// as a 4:2:0 decoder gives it, so a colour camera scores as its NV12 stream would.
+pub fn chroma_of_rgb(rgb: &[u8], width: usize, height: usize) -> f32 {
+    use crate::light::{chroma, Chroma};
+    let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+    let mut uv = vec![128u8; cw * ch * 2];
+    for cy in 0..ch {
+        for cx in 0..cw {
+            let i = ((2 * cy).min(height - 1) * width + (2 * cx).min(width - 1)) * 3;
+            let (r, g, b) = (rgb[i] as i32, rgb[i + 1] as i32, rgb[i + 2] as i32);
+            // studio-swing Cb / Cr (BT.601), as the decoder's planes would hold them
+            let u = (128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8)).clamp(0, 255);
+            let v = (128 + ((112 * r - 94 * g - 18 * b + 128) >> 8)).clamp(0, 255);
+            uv[(cy * cw + cx) * 2] = u as u8;
+            uv[(cy * cw + cx) * 2 + 1] = v as u8;
+        }
+    }
+    chroma(&Chroma::Interleaved { plane: &uv, stride: cw * 2, width: cw, height: ch })
+}
+
 /// The [`crate::light::chroma`] score of a decoded frame, if it has colour planes.
 fn chroma_of(frame: &gst_video::VideoFrameRef<&gst::BufferRef>, info: &gst_video::VideoInfo) -> Option<f32> {
     use crate::light::{chroma, Chroma};
